@@ -1,0 +1,74 @@
+name: Test RPM signing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'IvanSaratov/packages' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.fixture.outputs.sha256 }}
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - &fixture
+        name: Build and inspect the fixed test RPM without secrets
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -t signing-smoke tools
+          mkdir "$RUNNER_TEMP/fixture"
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,exec,nosuid,nodev --tmpfs /var/tmp:rw,exec,nosuid,nodev \
+            --mount "type=bind,src=$PWD/tests/signing-smoke,dst=/smoke,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/fixture,dst=/output" \
+            signing-smoke bash /smoke/verify.sh build
+          digest=$(sha256sum "$RUNNER_TEMP/fixture/"*.rpm | cut -d' ' -f1)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "sha256=$digest" | tee -a "$GITHUB_OUTPUT"
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - *checkout
+      - *fixture
+      - name: Require a byte-identical rebuild before using the signing key
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+          ACTUAL: ${{ steps.fixture.outputs.sha256 }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ && "$EXPECTED" == "$ACTUAL" ]]
+      - name: Check out the reviewed signer and public certificate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: c7c3ddaf96462e0d12ed7e0b0e425b4127393da4
+          path: candidate
+          persist-credentials: false
+      - name: Sign and verify entirely in temporary memory
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+          RPM_SIGNING_PRIVATE_KEY: ${{ secrets.RPM_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$RPM_SIGNING_PRIVATE_KEY"
+          export -n RPM_SIGNING_PRIVATE_KEY
+          printf '%s\n' "$RPM_SIGNING_PRIVATE_KEY" | docker run --rm -i --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev --tmpfs /var/tmp:rw,noexec,nosuid,nodev \
+            --mount "type=bind,src=$PWD/tests/signing-smoke,dst=/smoke,readonly" \
+            --mount "type=bind,src=$PWD/candidate,dst=/source,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/fixture,dst=/input,readonly" \
+            signing-smoke bash /smoke/verify.sh sign "$EXPECTED"
