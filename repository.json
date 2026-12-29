@@ -7,12 +7,13 @@
       "arch": "x86_64"
     }
   ],
-  "packages": {
-    "finances": {
-      "key": "keys/RPM-GPG-KEY-finances",
-      "fingerprint": "596868911C1A853E42B542B6E9FDF6D61C3EE740",
-      "epoch": 0
-    }
+  "signing": {
+    "key": "keys/RPM-GPG-KEY-finances",
+    "fingerprint": "596868911C1A853E42B542B6E9FDF6D61C3EE740"
   },
+  "packages": {
+    "finances": {"epoch": 0}
+  },
+  "retired_releases": [],
   "history_hours": 48
 }

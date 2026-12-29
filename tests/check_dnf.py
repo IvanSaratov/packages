@@ -28,6 +28,18 @@ def check(base):
         repo = response.read().decode()
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
+        signing = config["signing"]
+        key_path = signing["key"]
+        expected_url = config["site_url"] + "/" + key_path
+        if [line for line in repo.splitlines() if line.startswith("gpgkey=")] != ["gpgkey=" + expected_url]:
+            raise RuntimeError("Unexpected repository key URL")
+        with urlopen(base + "/" + key_path, timeout=30) as response:
+            if response.read() != (ROOT / key_path).read_bytes():
+                raise RuntimeError("Published key differs from the repository key")
+        keyring = work / "rpmdb"
+        keyring.mkdir()
+        rpm_args = ("--dbpath", str(keyring), "--define", "_keyring rpmdb")
+        run("rpmkeys", *rpm_args, "--import", str(ROOT / key_path))
         repos = work / "repos"
         repos.mkdir()
         (repos / "personal.repo").write_text(repo.replace(config["site_url"], base))
@@ -57,22 +69,14 @@ def check(base):
             destination = prefix / "downloads"
             destination.mkdir()
             run(*dnf, "download", "--destdir=" + str(destination), *names)
-            files = list(destination.glob("*.rpm"))
-            if len(files) != len(names):
-                raise RuntimeError("DNF did not download every expected package")
-            for rpm in files:
-                name = run("rpm", "-qp", "--qf", "%{NAME}", str(rpm)).strip()
-                policy = config["packages"][name]
-                key = prefix / (name + ".asc")
-                with urlopen(base + "/" + policy["key"], timeout=30) as response:
-                    key.write_bytes(response.read())
-                keyring = prefix / ("rpmdb-" + name)
-                keyring.mkdir()
-                run("rpmkeys", "--dbpath", str(keyring), "--define", "_keyring rpmdb",
-                    "--import", str(key))
-                run("rpmkeys", "--dbpath", str(keyring), "--define", "_keyring rpmdb",
-                    "--define", "_pkgverify_level signature", "--checksig", str(rpm))
+            downloaded = []
+            for rpm in destination.glob("*.rpm"):
+                run("rpmkeys", *rpm_args, "--define", "_pkgverify_level signature", "--checksig", str(rpm))
+                name = run("rpm", *rpm_args, "-qp", "--qf", "%{NAME}", str(rpm)).strip()
+                downloaded.append(name)
                 print("DNF download and mandatory signature: " + rpm.name, flush=True)
+            if sorted(downloaded) != names or not set(names) <= config["packages"].keys():
+                raise RuntimeError("DNF did not download exactly the expected packages")
 
 
 def main():

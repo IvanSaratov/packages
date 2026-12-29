@@ -20,8 +20,8 @@ cat ivansaratov-fedora.repo
 sudo install -m 0644 ivansaratov-fedora.repo /etc/yum.repos.d/ivansaratov-fedora.repo
 sudo dnf install finances</code></pre>
   <p>При первом импорте ключа сверьте его отпечаток:</p>
-  <pre><code>596868911C1A853E42B542B6E9FDF6D61C3EE740</code></pre>
-  <p><a href="keys/RPM-GPG-KEY-finances">Открытый ключ подписи Finances</a>.</p>
+  <pre><code>{{SIGNING_FINGERPRINT}}</code></pre>
+  <p><a href="{{SIGNING_KEY}}">Открытый ключ репозитория</a>.</p>
   <h2>Обновление</h2>
   <pre><code>sudo dnf upgrade</code></pre>
   <p>Установка и обновление пакетов выполняются через DNF без GitHub-токена.

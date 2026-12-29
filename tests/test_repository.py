@@ -118,8 +118,8 @@ printf 'repository fixture\\n' > %{{buildroot}}/usr/share/{name}/fixture
             "repository": "example/packages",
             "site_url": "https://packages.example.invalid",
             "targets": [{"releasever": "44", "arch": "x86_64"}],
-            "packages": {"sample": {"key": "keys/approved.asc",
-                                     "fingerprint": self.keys[0][0], "epoch": 0}},
+            "signing": {"key": "keys/approved.asc", "fingerprint": self.keys[0][0]},
+            "packages": {"sample": {"epoch": 0}},
             "history_hours": 48,
         }
         self.payloads = {}
@@ -235,6 +235,36 @@ printf 'repository fixture\\n' > %{{buildroot}}/usr/share/{name}/fixture
         self.assertEqual(sorted(p.find(PRIMARY + "version").get("ver") for p in self.packages()),
                          ["1.0.0", "2.0.0"])
 
+    def test_only_exact_retired_release_is_skipped_before_download(self):
+        self.config["packages"]["second"] = {"epoch": 0}
+        legacy = self.make_release(payload=self.wrong_key)
+        self.config["retired_releases"] = [legacy["tag_name"]]
+        replacement = self.make_release(release="2.fc44")
+        other = self.make_release(name="second")
+        self.build([legacy, replacement, other])
+        self.assertNotIn(legacy["assets"][0]["browser_download_url"], self.downloads)
+        self.assertEqual(sorted((p.find(PRIMARY + "name").text,
+                                 p.find(PRIMARY + "version").get("rel")) for p in self.packages()),
+                         [("sample", "2.fc44"), ("second", "1.fc44")])
+
+    def test_retirement_does_not_hide_unrelated_signature_failures(self):
+        retired = self.make_release(release="2.fc44")
+        self.config["retired_releases"] = [retired["tag_name"]]
+        valid = self.make_release(version="2.0.0")
+        for reason, payload in (("wrong signer", self.wrong_key), ("unsigned", self.unsigned)):
+            with self.subTest(reason=reason):
+                self.downloads.clear()
+                bad = self.make_release(payload=payload)
+                self.assert_rejected([retired, valid, bad])
+                self.assertIn(bad["assets"][0]["browser_download_url"], self.downloads)
+
+    def test_retirement_requires_a_list_of_exact_release_tags(self):
+        for invalid in ("sample-v1.0.0-1.fc44", ["sample-v*"], ["sample-v1.0.0-?.fc44"], [42]):
+            with self.subTest(invalid=invalid):
+                self.config["retired_releases"] = invalid
+                self.assert_rejected()
+                self.assertFalse(self.downloads)
+
     def test_multiple_registered_projects_are_indexed(self):
         self.config["packages"]["second"] = dict(self.config["packages"]["sample"])
         self.build([self.release, self.make_release(name="second")])
@@ -244,6 +274,10 @@ printf 'repository fixture\\n' > %{{buildroot}}/usr/share/{name}/fixture
         # Query local RPM-MD with the generated client policy, offline.
         repo = (self.output / "ivansaratov-fedora.repo").read_text()
         self.assertNotIn("includepkgs", repo)
+        self.assertEqual([line for line in repo.splitlines() if line.startswith("gpgkey=")],
+                         ["gpgkey=https://packages.example.invalid/keys/approved.asc"])
+        self.assertEqual(repo.count("https://packages.example.invalid/keys/"), 1)
+        self.assertEqual(list((self.output / "keys").iterdir()), [self.output / "keys/approved.asc"])
         (self.root / "local.repo").write_text(repo.replace(self.config["site_url"], self.output.as_uri()))
         names = command("dnf", "--releasever=44", "--forcearch=x86_64", "--repo=ivansaratov-fedora",
                         f"--setopt=reposdir={self.root}", f"--setopt=system_cachedir={self.root}/cache",
@@ -265,9 +299,26 @@ printf 'repository fixture\\n' > %{{buildroot}}/usr/share/{name}/fixture
         self.assertNotIn(unknown["assets"][0]["browser_download_url"], self.downloads)
         self.assertFalse(any(url.endswith(".asc") for url in self.downloads))
 
+    def test_package_signing_fields_rejected_even_if_identical_to_repository(self):
+        policy = self.config["signing"]
+        for field in ("key", "fingerprint", "signing_key"):
+            with self.subTest(field=field):
+                self.config["packages"]["sample"] = {"epoch": 0, field: policy.get(field, policy["key"])}
+                self.assert_rejected()
+                self.assertFalse(self.downloads)
+
     def test_trusted_key_fingerprint_mismatch_rejected(self):
-        self.config["packages"]["sample"]["fingerprint"] = self.keys[1][0]
+        self.config["signing"]["fingerprint"] = self.keys[1][0]
         self.assert_rejected()
+        self.assertFalse(self.downloads)
+
+    def test_multiple_public_keys_rejected_even_with_approved_key_first(self):
+        # Two primary keys in one armored block must not expand trust.
+        bundle = command("gpg", "--batch", "--armor", "--export",
+                         self.keys[0][0], self.keys[1][0], env=self.env)
+        (self.root / "keys" / "approved.asc").write_text(bundle)
+        self.assert_rejected()
+        self.assertFalse(self.downloads)
 
     def test_registered_release_missing_rpm_rejected(self):
         self.release["assets"] = []

@@ -56,50 +56,66 @@ def load_config(path):
     for target in config["targets"]:
         if not re.fullmatch(r"[0-9]+", target["releasever"]) or not re.fullmatch(r"[A-Za-z0-9_]+", target["arch"]):
             raise ValueError("Invalid Fedora target")
+    signing = config.get("signing")
+    if not isinstance(signing, dict) or set(signing) != {"key", "fingerprint"}:
+        raise ValueError("Exactly one repository signing key is required")
+    if not re.fullmatch(r"keys/[A-Za-z0-9_.-]+", signing["key"]):
+        raise ValueError("Invalid signing key path")
+    key = (root / signing["key"]).resolve()
+    if not key.is_relative_to(root) or not key.is_file():
+        raise ValueError("Signing key must be a file inside the repository")
+    if not re.fullmatch(r"(?:[0-9A-F]{40}|[0-9A-F]{64})", signing["fingerprint"]):
+        raise ValueError("Invalid expected key fingerprint")
+    retired = config.get("retired_releases", [])
+    if not isinstance(retired, list) or any(
+            not isinstance(tag, str) or not re.fullmatch(r"[\w.+-]+-v[\w.+-]+-[\w.+]+\.fc[0-9]+", tag, re.ASCII)
+            for tag in retired):
+        raise ValueError("Expected a list of exact retired release tags")
     for name, policy in config["packages"].items():
-        if not SAFE_PART.fullmatch(name) or not re.fullmatch(r"keys/[A-Za-z0-9_.-]+", policy["key"]):
+        if not SAFE_PART.fullmatch(name) or not isinstance(policy, dict) or set(policy) - {"epoch"}:
             raise ValueError("Invalid package policy")
-        key = (root / policy["key"]).resolve()
-        if not key.is_relative_to(root) or not key.is_file():
-            raise ValueError("Signing key must be a file inside the repository")
-        if not re.fullmatch(r"(?:[0-9A-F]{40}|[0-9A-F]{64})", policy["fingerprint"]):
-            raise ValueError("Invalid expected key fingerprint")
         if type(policy.get("epoch", 0)) is not int or policy.get("epoch", 0) < 0:
             raise ValueError("Invalid expected RPM epoch")
     return root, config
 
 
-def trusted_keyrings(root, config, work, site):
-    rings = {}
-    gpg_home = work / "gnupg"
-    gpg_home.mkdir(mode=0o700)
-    for name, policy in config["packages"].items():
-        key = root / policy["key"]
-        data = key.read_bytes()
-        if (not data.startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----")
-                or not data.rstrip().endswith(b"-----END PGP PUBLIC KEY BLOCK-----")
-                or b"PRIVATE KEY" in data):
-            raise ValueError("Only armored public signing keys can be published")
-        listing = run("gpg", "--batch", "--homedir", str(gpg_home),
-                      "--with-colons", "--show-keys", str(key))
-        primary, awaiting = [], False
-        for line in listing.splitlines():
-            kind = line.split(":", 1)[0]
-            if kind == "pub":
-                awaiting = True
-            elif kind == "fpr" and awaiting:
-                primary.append(line.split(":")[9])
-                awaiting = False
-        if primary != [policy["fingerprint"]]:
-            raise ValueError(f"Signing key fingerprint mismatch for {name}")
-        ring = work / ("rpmdb-" + name)
-        ring.mkdir()
-        run("rpmkeys", "--dbpath", str(ring), "--define", "_keyring rpmdb", "--import", str(key))
-        rings[name] = ring
-        destination = site / policy["key"]
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(data)
-    return rings
+def trusted_keyring(root, config, work):
+    """Import the pinned certificate into a fresh, isolated RPM database."""
+    policy = config["signing"]
+    key = root / policy["key"]
+    data = key.read_bytes()
+    if (not data.startswith(b"-----BEGIN PGP PUBLIC KEY BLOCK-----")
+            or not data.rstrip().endswith(b"-----END PGP PUBLIC KEY BLOCK-----")
+            or data.count(b"-----BEGIN PGP") != 1 or b"PRIVATE KEY" in data):
+        raise ValueError("Expected one armored public signing key")
+    home = work / "public-gnupg"
+    home.mkdir(mode=0o700)
+    listing = run("gpg", "--batch", "--homedir", str(home),
+                  "--with-colons", "--show-keys", str(key))
+    primary = []
+    for line in listing.splitlines():
+        fields = line.split(":")
+        if fields[0] == "pub":
+            primary.append(None)
+        elif fields[0] == "fpr" and primary and primary[-1] is None:
+            primary[-1] = fields[9]
+    if primary != [policy["fingerprint"]]:
+        raise ValueError("Repository signing key fingerprint mismatch")
+    ring = work / "rpmdb"
+    ring.mkdir()
+    args = ("--dbpath", str(ring), "--define", "_keyring rpmdb")
+    run("rpmkeys", *args, "--import", str(key))
+    return args
+
+
+def verify_rpm(package, ring_args):
+    # Digest-only verification is insufficient for unsigned packages.
+    run("rpmkeys", *ring_args, "--define", "_pkgverify_level signature", "--checksig", str(package))
+
+
+def rpm_identity(package, ring_args):
+    return run("rpm", *ring_args, "-qp", "--qf",
+               "%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}", str(package)).strip()
 
 
 def selected_rpms(config, releases):
@@ -108,6 +124,8 @@ def selected_rpms(config, releases):
         if release.get("draft") is not False or release.get("prerelease") is not False or release.get("immutable") is not True:
             continue
         tag = release.get("tag_name", "")
+        if tag in config.get("retired_releases", []):
+            continue
         name = next((n for n in sorted(config["packages"], key=len, reverse=True)
                      if tag.startswith(n + "-v")), None)
         if name is None:
@@ -196,7 +214,11 @@ def build_repository(config_path, releases, output, *, download=download_url, pr
         work = Path(temporary)
         site = work / "site"
         site.mkdir()
-        rings = trusted_keyrings(root, config, work, site)
+        ring_args = trusted_keyring(root, config, work)
+        signing = config["signing"]
+        public_key = site / signing["key"]
+        public_key.parent.mkdir()
+        shutil.copyfile(root / signing["key"], public_key)
         packages = []
         identities = set()
         inputs = {}
@@ -212,11 +234,8 @@ def build_repository(config_path, releases, output, *, download=download_url, pr
             download(url, local, asset["size"])
             if local.stat().st_size != asset["size"] or hashlib.sha256(local.read_bytes()).hexdigest() != asset["digest"][7:]:
                 raise ValueError(f"RPM asset checksum mismatch: {filename}")
-            ring_args = ("--dbpath", str(rings[name]), "--define", "_keyring rpmdb")
-            # The default rpmkeys policy accepts unsigned digest-only packages.
-            run("rpmkeys", *ring_args, "--define", "_pkgverify_level signature", "--checksig", str(local))
-            identity = run("rpm", *ring_args, "-qp", "--qf",
-                           "%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}", str(local)).strip()
+            verify_rpm(local, ring_args)
+            identity = rpm_identity(local, ring_args)
             expected = f"{name}|{config['packages'][name].get('epoch', 0)}|{version}|{rpm_release}|{arch}"
             if identity != expected or identity in identities:
                 raise ValueError(f"RPM identity mismatch or duplicate: {filename}")
@@ -259,13 +278,12 @@ def build_repository(config_path, releases, output, *, download=download_url, pr
             if relative in current_metadata:
                 records[relative] = {"path": relative, "sha256": digest, "seen_at": now}
 
-        key_urls = sorted({config["site_url"] + "/" + p["key"] for p in config["packages"].values()})
         repo = ("[ivansaratov-fedora]\n"
                 "name=IvanSaratov packages for Fedora $releasever - $basearch\n"
                 f"baseurl={config['site_url']}/fedora/$releasever/$basearch/\n"
                 "enabled=1\ngpgcheck=1\nrepo_gpgcheck=0\nmetadata_expire=0\n"
                 "skip_if_unavailable=0\n"
-                "gpgkey=" + "\n       ".join(key_urls) + "\n")
+                f"gpgkey={config['site_url']}/{signing['key']}\n")
         (site / "ivansaratov-fedora.repo").write_text(repo)
         listing = "<ul>" + "".join(
             f"<li>{html.escape(p['name'])} {html.escape(p['version'])}-{html.escape(p['release'])} "
@@ -275,7 +293,10 @@ def build_repository(config_path, releases, output, *, download=download_url, pr
         template = root / "site/index.html"
         if template.is_symlink():
             raise ValueError("Site template must not be a symlink")
-        (site / "index.html").write_text(template.read_text().replace("<!-- PACKAGES -->", listing))
+        page = (template.read_text().replace("<!-- PACKAGES -->", listing)
+                .replace("{{SIGNING_KEY}}", signing["key"])
+                .replace("{{SIGNING_FINGERPRINT}}", signing["fingerprint"]))
+        (site / "index.html").write_text(page)
         state = {"format": 1, "packages": packages, "current_metadata": sorted(current_metadata),
                  "metadata": sorted(records.values(), key=lambda r: r["path"])}
         (site / "repository-state.json").write_text(json.dumps(state, indent=2) + "\n")
