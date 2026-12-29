@@ -182,11 +182,11 @@ printf 'repository fixture\\n' > %{{buildroot}}/usr/share/{name}/fixture
         self.assertFalse(any(n.endswith((".rpm", ".py", ".asc.tmp")) or "private" in n for n in files))
         self.assertEqual((self.output / "keys/approved.asc").read_bytes(), self.keys[0][1])
         repo = (self.output / "ivansaratov-fedora.repo").read_text()
-        self.assertIn("gpgcheck=1", repo)
+        self.assertIn("gpgcheck=1", repo.splitlines())
         self.assertIn("repo_gpgcheck=0", repo)
         self.assertIn("metadata_expire=0", repo)
         self.assertIn("https://packages.example.invalid/keys/approved.asc", repo)
-        self.assertIn("includepkgs=sample", repo)
+        self.assertNotIn("includepkgs", repo)
 
     def test_unsigned_rpm_rejected(self):
         self.assert_rejected([self.make_release(payload=self.unsigned)])
@@ -241,6 +241,15 @@ printf 'repository fixture\\n' > %{{buildroot}}/usr/share/{name}/fixture
         self.assertEqual(sorted(p.find(PRIMARY + "name").text for p in self.packages()),
                          ["sample", "second"])
 
+        # Query local RPM-MD with the generated client policy, offline.
+        repo = (self.output / "ivansaratov-fedora.repo").read_text()
+        self.assertNotIn("includepkgs", repo)
+        (self.root / "local.repo").write_text(repo.replace(self.config["site_url"], self.output.as_uri()))
+        names = command("dnf", "--releasever=44", "--forcearch=x86_64", "--repo=ivansaratov-fedora",
+                        f"--setopt=reposdir={self.root}", f"--setopt=system_cachedir={self.root}/cache",
+                        "repoquery", "--available", "--queryformat", "%{name}\n")
+        self.assertEqual(sorted(names.splitlines()), ["sample", "second"])
+
     def test_overlapping_package_names_are_indexed(self):
         self.config["packages"]["sample-viewer"] = dict(self.config["packages"]["sample"])
         self.build([self.release, self.make_release(name="sample-viewer")])
@@ -252,7 +261,8 @@ printf 'repository fixture\\n' > %{{buildroot}}/usr/share/{name}/fixture
         self.release["assets"].append({"name": "approved.asc", "state": "uploaded",
                                        "digest": "sha256:" + "0" * 64, "size": 100})
         self.build([self.release, unknown])
-        self.assertEqual(len(self.packages()), 1)
+        self.assertEqual([p.find(PRIMARY + "name").text for p in self.packages()], ["sample"])
+        self.assertNotIn(unknown["assets"][0]["browser_download_url"], self.downloads)
         self.assertFalse(any(url.endswith(".asc") for url in self.downloads))
 
     def test_trusted_key_fingerprint_mismatch_rejected(self):

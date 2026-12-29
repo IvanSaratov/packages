@@ -46,7 +46,7 @@ def check(base):
                 and p["arch"] in (target["arch"], "noarch")
             }
             query = run(*dnf, "repoquery", "--available",
-                        "--queryformat", "%{name}-%{version}-%{release}.%{arch}")
+                        "--queryformat", "%{name}-%{version}-%{release}.%{arch}\n")
             actual = set(query.splitlines())
             if actual != expected:
                 raise RuntimeError(f"DNF package set differs: {actual} != {expected}")

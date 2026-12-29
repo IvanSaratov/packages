@@ -260,13 +260,11 @@ def build_repository(config_path, releases, output, *, download=download_url, pr
                 records[relative] = {"path": relative, "sha256": digest, "seen_at": now}
 
         key_urls = sorted({config["site_url"] + "/" + p["key"] for p in config["packages"].values()})
-        names = " ".join(sorted(config["packages"]))
         repo = ("[ivansaratov-fedora]\n"
                 "name=IvanSaratov packages for Fedora $releasever - $basearch\n"
                 f"baseurl={config['site_url']}/fedora/$releasever/$basearch/\n"
                 "enabled=1\ngpgcheck=1\nrepo_gpgcheck=0\nmetadata_expire=0\n"
                 "skip_if_unavailable=0\n"
-                f"includepkgs={names}\n"
                 "gpgkey=" + "\n       ".join(key_urls) + "\n")
         (site / "ivansaratov-fedora.repo").write_text(repo)
         listing = "<ul>" + "".join(
